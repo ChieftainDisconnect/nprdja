@@ -1,0 +1,88 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { SecType, type Contract, type IBApiNext } from "@stoqey/ib";
+import type { TimeRange } from "gloomberb/time-series";
+import type { Quote, PricePoint, TickerFinancials } from "gloomberb/types/financials";
+import type { BrokerContractRef } from "gloomberb/types/instrument";
+import { parseFinStatements, parseReportSnapshot } from "gloom-ibkr/fundamental-parser";
+import { normalizeIbkrContract, normalizeIbkrSecType } from "./contracts";
+import { IBKR_DATA_TIMEOUT, withTimeout } from "./timeouts";
+
+export interface IbkrTickerFinancialsContext {
+  resolveContract(ticker: string, exchange: string, instrument: BrokerContractRef | null): Promise<Contract>;
+  getQuote(
+    ticker: string,
+    exchange: string,
+    instrument?: BrokerContractRef | null,
+  ): Promise<Quote>;
+  getPriceHistory(
+    ticker: string,
+    exchange: string,
+    range: TimeRange,
+    instrument?: BrokerContractRef | null,
+  ): Promise<PricePoint[]>;
+  fetchFundamentalData(contract: Contract, reportType: string): Promise<string | null>;
+}
+
+export async function fetchIbkrFundamentalData(
+  api: IBApiNext,
+  contract: Contract,
+  reportType: string,
+): Promise<string | null> {
+  try {
+    // The TWS client types this as `string | undefined`; callers here treat a
+    // missing report as null.
+    return await withTimeout(
+      api.getFundamentalData(normalizeIbkrContract(contract), reportType),
+      IBKR_DATA_TIMEOUT,
+      `getFundamentalData(${reportType})`,
+    ) ?? null;
+  } catch {
+    return null; // Paper account or no Reuters subscription; source fallback handles it.
+  }
+}
+
+export async function loadIbkrTickerFinancials(
+  context: IbkrTickerFinancialsContext,
+  {
+    ticker,
+    exchange,
+    instrument,
+  }: {
+    ticker: string;
+    exchange: string;
+    instrument?: BrokerContractRef | null;
+  },
+): Promise<TickerFinancials> {
+  const contract = await withTimeout(
+    context.resolveContract(ticker, exchange, instrument ?? null),
+    IBKR_DATA_TIMEOUT,
+    "resolveContract",
+  );
+
+  const supportsFundamentals = !contract.secType || normalizeIbkrSecType(contract.secType) === SecType.STK;
+  const [quote, priceHistory, snapshotXml, statementsXml] = await Promise.all([
+    context.getQuote(ticker, exchange, instrument),
+    context.getPriceHistory(ticker, exchange, "1Y", instrument).catch(() => [] as PricePoint[]),
+    supportsFundamentals ? context.fetchFundamentalData(contract, "ReportSnapshot") : Promise.resolve(null),
+    supportsFundamentals ? context.fetchFundamentalData(contract, "ReportsFinStatements") : Promise.resolve(null),
+  ]);
+
+  const fundamentals = snapshotXml ? parseReportSnapshot(snapshotXml) : {};
+  const statements = statementsXml ? parseFinStatements(statementsXml) : { annual: [], quarterly: [] };
+
+  if (priceHistory.length >= 2) {
+    const oldest = priceHistory[0]!.close;
+    const newest = priceHistory[priceHistory.length - 1]!.close;
+    if (oldest > 0) {
+      fundamentals.return1Y = (newest - oldest) / oldest;
+    }
+  }
+
+  return {
+    quote,
+    fundamentals,
+    annualStatements: statements.annual,
+    quarterlyStatements: statements.quarterly,
+    priceHistory,
+  };
+}

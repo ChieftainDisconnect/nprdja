@@ -1,0 +1,81 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import type { BrokerInstanceConfig } from "gloomberb/types/config";
+import type { TickerRecord } from "gloomberb/types/ticker";
+import type { BrokerOrderRequest } from "gloomberb/types/trading";
+import { isGatewayConfigured, type IbkrConfig } from "gloom-ibkr/config";
+import { normalizeIbkrExpiry } from "../../gateway/routing";
+import { setTradeTicketMessage, type TradeTicketState } from "../../trading/state";
+import { isLimitOrder, isStopOrder } from "../utils";
+
+export function buildTradeOrderRequest({
+  currentAccountId,
+  gatewayRequiredMessage,
+  isGatewayMode,
+  normalizedConfig,
+  selectedInstance,
+  symbol,
+  ticketState,
+  ticker,
+}: {
+  currentAccountId?: string;
+  gatewayRequiredMessage: string;
+  isGatewayMode: boolean;
+  normalizedConfig: IbkrConfig | null;
+  selectedInstance?: BrokerInstanceConfig;
+  symbol: string | null;
+  ticketState: TradeTicketState;
+  ticker: TickerRecord | null;
+}): BrokerOrderRequest | null {
+  if (!symbol || !ticker) return null;
+  if (!selectedInstance || !normalizedConfig || !isGatewayMode || !isGatewayConfigured(selectedInstance.config)) {
+    setTradeTicketMessage(symbol, undefined, gatewayRequiredMessage, ticker);
+    return null;
+  }
+  if (!ticketState.draft.contract.symbol) {
+    setTradeTicketMessage(symbol, undefined, "Choose a contract before previewing an order.", ticker);
+    return null;
+  }
+  if (!currentAccountId) {
+    setTradeTicketMessage(symbol, undefined, "Select an IBKR account before trading.", ticker);
+    return null;
+  }
+
+  const rawExpiry = ticketState.draft.contract.lastTradeDateOrContractMonth?.trim();
+  const normalizedExpiry = rawExpiry ? normalizeIbkrExpiry(rawExpiry) : undefined;
+  if (rawExpiry && !normalizedExpiry) {
+    setTradeTicketMessage(
+      symbol,
+      undefined,
+      `Invalid IBKR contract expiry "${rawExpiry}". Expected yyyyMM or yyyyMMdd.`,
+      ticker,
+    );
+    return null;
+  }
+
+  const request: BrokerOrderRequest = {
+    ...ticketState.draft,
+    brokerInstanceId: selectedInstance.id,
+    accountId: currentAccountId,
+    contract: {
+      ...ticketState.draft.contract,
+      brokerId: "ibkr",
+      brokerInstanceId: ticketState.draft.contract.brokerInstanceId ?? selectedInstance.id,
+      ...(ticketState.draft.contract.lastTradeDateOrContractMonth !== undefined
+        ? { lastTradeDateOrContractMonth: normalizedExpiry }
+        : {}),
+    },
+  };
+  if (request.quantity <= 0) {
+    setTradeTicketMessage(symbol, undefined, "Quantity must be greater than zero.", ticker);
+    return null;
+  }
+  if (isLimitOrder(request.orderType) && request.limitPrice == null) {
+    setTradeTicketMessage(symbol, undefined, "Limit orders require a limit price.", ticker);
+    return null;
+  }
+  if (isStopOrder(request.orderType) && request.stopPrice == null) {
+    setTradeTicketMessage(symbol, undefined, "Stop orders require a stop price.", ticker);
+    return null;
+  }
+  return request;
+}
